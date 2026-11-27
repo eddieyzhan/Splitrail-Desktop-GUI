@@ -22,13 +22,17 @@ TOOLS = {'Codex CLI', 'Codex via Pi', 'Claude Code', 'Gemini CLI', 'Antigravity 
          'Copilot', 'GitHub Copilot', 'Windsurf', 'Kilo Code', 'Droid', 'Goose'}
 
 
+def private_model_id(name: str) -> str:
+    return 'custom-' + digest(name)[:16]
+
+
 def safe_model(name: str) -> str:
     key = model_key(name)
     if key in CATALOG['models']:
         return key
     if re.fullmatch(r'custom-[a-f0-9]{16}', name):
         return name
-    return 'custom-' + digest(name)[:16]
+    return private_model_id(name)
 
 
 def safe_tool(name: str) -> str:

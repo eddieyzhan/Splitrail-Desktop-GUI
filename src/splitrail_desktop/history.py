@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .domain import DailyUsage, ModelDetail, TokenUsage, UsageDataset
-from .portable import data_dir, usage_dataset
-from .sync_payload import count, decode_dataset, encode_dataset, safe_tool
+from .portable import data_dir, estimate_cost, usage_dataset
+from .pricing import CATALOG, custom_rates, load_overrides, model_key
+from .sync_payload import count, decode_dataset, encode_dataset, private_model_id, safe_tool
 
 HISTORY_FILE = 'usage-history-v1.sqlite'
 # Bump when request identities or counting rules change. A new version starts
@@ -216,6 +218,75 @@ def _advance(state, candidate, *, native=False):
     return add_usage(_decode(state['recorded']), increment)
 
 
+def _newly_public_models(state, events):
+    """Match old private IDs only when a request now identifies a public model."""
+    missing = {m['model'] for row in state['recorded']['days'] if row['tool'] in _CODEX
+               for m in row['models'] if m['model'].startswith('custom-') and m['cost'] == 0}
+    if not missing or not events:
+        return {}
+    overrides = load_overrides()
+    result = {}
+    for name in {e['model'] for e in events}:
+        public = model_key(name)
+        old = private_model_id(name)
+        if old in missing and public in CATALOG['models'] and custom_rates(name, overrides) is None:
+            result[name] = old
+    return result
+
+
+def _restore_model_row(row, changes):
+    if not changes:
+        return row
+    messages = {}
+    for old, count in row.model_messages.items():
+        name, _ = changes.get(old, (old, 0))
+        messages[name] = messages.get(name, 0) + count
+    details = []
+    extra = 0
+    for model in row.model_details:
+        name, cost = changes.get(model.name, (model.name, 0))
+        details.append(replace(model, name=name, cost=model.cost + cost))
+        extra += cost
+    updated = replace(row, cost=row.cost + extra, model_details=tuple(details), model_messages=messages)
+    return _add_row(_empty(row), updated)  # Coalesce public names shared by multiple aliases.
+
+
+def _restore_request_prices(state, booked):
+    """Fill previously unpriced model-days only with a complete matching replay."""
+    recorded = _decode(state['recorded'])
+    restored, reference_names = defaultdict(dict), defaultdict(dict)
+    hourly_costs = defaultdict(float)
+    for row in recorded.days:
+        key = (row.analyzer, row.day)
+        for detail in row.model_details:
+            events = booked.get((*key, detail.name))
+            if detail.cost or not detail.tokens.total or not events:
+                continue
+            public = model_key(events[0]['model'])
+            # Compare collector metadata under its current name even when only
+            # part of the original log survives. Renaming adds no usage or cost.
+            reference_names[key][detail.name] = (public, 0)
+            if any(estimate_cost(e) is None for e in events):
+                continue
+            replay = usage_dataset(events)
+            day = replay.days[0]
+            if day.tokens != detail.tokens:
+                continue
+            restored[key][detail.name] = (public, day.cost)
+            for hour in replay.hours:
+                hourly_costs[(hour.analyzer, hour.day, hour.hour)] += hour.cost
+    for field, changes in (('reference', reference_names), ('recorded', restored)):
+        if not changes:
+            continue
+        data = recorded if field == 'recorded' else _decode(state['reference'])
+        days = tuple(_restore_model_row(row, changes.get((row.analyzer, row.day))) for row in data.days)
+        hours = data.hours
+        if field == 'recorded':
+            hours = tuple(replace(h, cost=h.cost + hourly_costs.get((h.analyzer, h.day, h.hour), 0))
+                          for h in hours)
+        state[field] = _encode(replace(data, days=days, hours=hours))
+
+
 def record_usage(dataset: UsageDataset, events: list[dict] | None, *, scope='all',
                  directory: Path | None = None) -> tuple[UsageDataset, str | None]:
     path = (directory or data_dir()) / HISTORY_FILE
@@ -241,14 +312,22 @@ def record_usage(dataset: UsageDataset, events: list[dict] | None, *, scope='all
             state = _state(_decode(state['recorded']), reference, datetime.now(timezone.utc))
             connection.executemany('INSERT OR IGNORE INTO requests VALUES (?)',
                                    ((event['id'],) for event in (events or [])))
-        recorded = _advance(state, candidate, native=True)
+        old_names = _newly_public_models(state, events)
+        booked = defaultdict(list)
         new = []
+        cutoff_day = date.fromisoformat(state['day'])
         for event in events or []:
-            if datetime.fromisoformat(event['timestamp']).astimezone().date() < date.fromisoformat(state['day']):
+            day = datetime.fromisoformat(event['timestamp']).astimezone().date()
+            if day < cutoff_day:
                 continue
             cursor = connection.execute('INSERT OR IGNORE INTO requests VALUES (?)', (event['id'],))
             if cursor.rowcount:
                 new.append(event)
+            elif event['model'] in old_names:
+                booked[(event['source'], day, old_names[event['model']])].append(event)
+        if booked:
+            _restore_request_prices(state, booked)
+        recorded = _advance(state, candidate, native=True)
         if new:
             # Price each request once. Later rate/parser changes cannot reprice
             # these stored aggregates, and deletion of a source log cannot erase them.

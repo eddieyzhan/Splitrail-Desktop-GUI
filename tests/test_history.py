@@ -9,6 +9,7 @@ from unittest.mock import patch
 from splitrail_desktop import history
 from splitrail_desktop.domain import TokenUsage, UsageDataset, HourlyUsage
 from splitrail_desktop.portable import usage_dataset
+from splitrail_desktop.pricing import CATALOG
 from splitrail_desktop.sync_payload import decode_dataset, encode_dataset
 from test_combined import collector_fixture, event
 
@@ -86,6 +87,50 @@ class PreservedHistoryTests(unittest.TestCase):
         self.assertEqual(first, deleted)
         self.assertEqual(self.record([request]), first)
         self.assertEqual(sum(row.tokens.total for row in first.hours), 300_100)
+
+    def test_catalog_update_recovers_booked_requests_without_recounting_usage(self):
+        self.baseline = self.reference = UsageDataset((), {})
+        self.initialize()
+        day = '2026-11-23'
+        model = 'gpt-6.2-astra'
+        earlier = event('long', day, 'openai-codex/' + model)
+        later = dict(event('short', day, 'gpt-6.2-sol'), timestamp=day + 'T03:00:00Z')
+        later['usage'] = {**later['usage'], 'input_tokens': 250000}
+        priced = event('priced', day)
+        existing = [earlier, later, priced]
+        old_models = {k: v for k, v in CATALOG['models'].items() if not k.startswith('gpt-6.2-')}
+        with patch.dict(CATALOG, models=old_models):
+            before = self.record(existing)
+        self.assertEqual(before.days[0].cost, usage_dataset([priced]).days[0].cost)
+        new = event('arrived-during-upgrade', day, earlier['model'])
+        requests = existing + [new]
+        result = self.record(requests)
+        expected = decode_dataset(encode_dataset(usage_dataset(requests), '0' * 32, 'all'))
+        row = result.days[0]
+        self.assertEqual(row.tokens, expected.days[0].tokens)
+        self.assertAlmostEqual(row.cost, expected.days[0].cost)
+        self.assertEqual(row.model_messages, expected.days[0].model_messages)
+        self.assertEqual({m.name: m for m in row.model_details},
+                         {m.name: m for m in expected.days[0].model_details})
+        for actual, target in zip(result.hours, expected.hours, strict=True):
+            self.assertEqual(actual.tokens, target.tokens)
+            self.assertAlmostEqual(actual.cost, target.cost)
+        self.assertEqual(self.record(requests), result)
+        self.assertEqual(self.record([]), result)
+
+    def test_incomplete_replay_keeps_historical_cost_and_token_counts(self):
+        self.baseline = self.reference = UsageDataset((), {})
+        self.initialize()
+        requests = [event(name, '2026-11-23', 'gpt-6.2-astra') for name in ('first', 'missing')]
+        with patch.dict(CATALOG, models={k: v for k, v in CATALOG['models'].items() if k != 'gpt-6.2-astra'}):
+            before = self.record(requests)
+        partial = self.record(requests[:1])
+        self.assertEqual(partial.days[0].tokens, before.days[0].tokens)
+        self.assertEqual(partial.days[0].cost, 0)
+        self.assertEqual(partial.hours, before.hours)
+        row = self.record(requests).days[0]
+        self.assertEqual(row.model_messages, {'gpt-6.2-astra': 2})
+        self.assertAlmostEqual(row.cost, usage_dataset(requests).days[0].cost)
 
     def test_cutover_midday_excludes_seen_requests_and_includes_new_ones(self):
         self.old = event('seen-today', '2026-09-02')
