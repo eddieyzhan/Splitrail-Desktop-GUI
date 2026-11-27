@@ -75,6 +75,33 @@ class PricingTests(unittest.TestCase):
             self.assertAlmostEqual(estimate_cost(event), expected)
         self.assertEqual(resolve_rates('gpt-6-sol')['cache_read'], .2)
 
+    def test_gpt_6_1_terra_rates_and_request_context_threshold(self):
+        for name in ('gpt-6.1-terra', 'openai-codex/gpt-6.1-terra-latest'):
+            rate = resolve_rates(name)
+            self.assertEqual({key: rate[key] for key in ('input', 'cache_read', 'cache_write', 'output')},
+                             {'input': 1, 'cache_read': .05, 'cache_write': 1.25, 'output': 5})
+        for inp, expected in ((272000, .232), (272001, .439002)):
+            event = make_event('request', 'session', '2026-10-28T00:00:00Z', 'gpt-6.1-terra',
+                               dict(input_tokens=inp, cached_input_tokens=100000,
+                                    cache_write_input_tokens=20000, output_tokens=10000,
+                                    reasoning_output_tokens=5000))
+            self.assertAlmostEqual(estimate_cost(event), expected)
+
+    def test_gpt_6_2_standard_rates_and_long_requests(self):
+        for model, rates, short, long in (
+                ('gpt-6.2-sol', (2, .1, 2.5, 10), .464, .878004),
+                ('gpt-6.2-astra', (8, .4, 10, 40), 1.856, 3.512016)):
+            with self.subTest(model=model):
+                for name in (model, 'openai-codex/' + model + '-latest', model + '-2026-11-20'):
+                    rate = resolve_rates(name)
+                    self.assertEqual(tuple(rate[k] for k in ('input', 'cache_read', 'cache_write', 'output')), rates)
+                for inp, expected in ((272000, short), (272001, long)):
+                    request = make_event('request', 'session', '2026-11-23T00:00:00Z', model,
+                                         dict(input_tokens=inp, cached_input_tokens=100000,
+                                              cache_write_input_tokens=20000, output_tokens=10000,
+                                              reasoning_output_tokens=5000))
+                    self.assertAlmostEqual(estimate_cost(request), expected)
+
     def test_gemini_cost_includes_thinking_and_cache_once(self):
         original = dataset()
         updated, resolved, unknown = reprice_dataset(original)
